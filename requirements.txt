@@ -1,5 +1,4 @@
 fastapi
 uvicorn
-python-socketio[asynico_client]
-aiohttp
+wedsockets
 numpy
