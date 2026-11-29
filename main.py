@@ -1,8 +1,5 @@
-import asyncio
-import json
-import re
+import httpx
 import numpy as np
-import websockets
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -16,60 +13,26 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+TWELVEDATA_API_KEY = "PASTE_YOUR_TWELVEDATA_KEY_HERE"
+
 class SignalRequest(BaseModel):
-    ssid: str
-    pair: str = "EURGBP_otc"
+    ssid: str = ""
+    pair: str = "EUR/USD"
 
-QUOTE_SERVERS = [
-    "wss://api-us-south.po.market/socket.io/?EIO=4&transport=websocket",
-    "wss://api-us-north.po.market/socket.io/?EIO=4&transport=websocket",
-    "wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket",
-    "wss://api-fin.po.market/socket.io/?EIO=4&transport=websocket",
-    "wss://api-l.po.market/socket.io/?EIO=4&transport=websocket",
-    "wss://try-gf-eu.po.market/socket.io/?EIO=4&transport=websocket",
-]
+def normalize_pair(raw: str) -> str:
+    clean = raw.upper().replace("_OTC", "").replace(" OTC", "").strip()
+    if "/" not in clean and len(clean) == 6:
+        return f"{clean[:3]}/{clean[3:]}"
+    return clean
 
-HEADERS = {
-    "Origin": "https://pocketoption.com",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-}
-
-def extract_token(raw_ssid: str) -> str:
-    match = re.search(r'([a-f0-9]{32})', raw_ssid.strip(), re.IGNORECASE)
-    if not match:
-        raise ValueError("Missing 32-character sessionToken")
-    return match.group(1)
-
-async def fetch_ticks_from_server(uri: str, pair: str) -> list[float]:
-    ticks = []
-    async with websockets.connect(
-        uri,
-        additional_headers=HEADERS,
-        ping_interval=None,
-        open_timeout=4.0,
-    ) as ws:
-        # Engine.IO v4 handshake
-        await asyncio.wait_for(ws.recv(), timeout=3.0)  # 0{"sid":...}
-        await ws.send("40")
-        await asyncio.wait_for(ws.recv(), timeout=3.0)  # 40{"sid":...}
-
-        # Subscribe to live asset stream (no auth required for public quote feed)
-        await ws.send(f'42["changeSymbol",{{"asset":"{pair}","period":60}}]')
-
-        for _ in range(35):
-            msg = await asyncio.wait_for(ws.recv(), timeout=3.5)
-            if msg == "2":
-                await ws.send("3")
-            elif msg.startswith('42["updateStream"'):
-                payload = json.loads(msg[2:])[1]
-                if isinstance(payload, list):
-                    for entry in payload:
-                        # Format: ["EURGBP_otc", 1795971234.5, 0.85432]
-                        if isinstance(entry, list) and len(entry) >= 3:
-                            ticks.append(float(entry[2]))
-                if len(ticks) >= 5:
-                    return ticks
-    return ticks
+def compute_rsi(closes: np.ndarray, period: int = 14) -> float:
+    deltas = np.diff(closes)
+    gains = np.where(deltas > 0, deltas, 0.0)
+    losses = np.where(deltas < 0, -deltas, 0.0)
+    avg_gain = np.mean(gains[-period:])
+    avg_loss = np.mean(losses[-period:]) + 1e-9
+    rs = avg_gain / avg_loss
+    return float(100.0 - (100.0 / (1.0 + rs)))
 
 @app.get("/")
 def health():
@@ -77,57 +40,43 @@ def health():
 
 @app.post("/signal")
 async def get_signal(req: SignalRequest):
-    try:
-        token = extract_token(req.ssid)
-    except ValueError:
-        return {
-            "status": "error",
-            "message": "Invalid SSID. Paste your 32-character sessionToken or 42[\"auth\",...] string in Account.",
-        }
-
-    # Race all quote servers in parallel; take the first one that returns >= 3 live ticks
-    tasks = [asyncio.create_task(fetch_ticks_from_server(uri, req.pair)) for uri in QUOTE_SERVERS]
-    prices = []
-    errors = []
+    symbol = normalize_pair(req.pair)
+    url = (
+        f"https://twelvedata.com"
+        f"?symbol={symbol}&interval=1min&outputsize=30&apikey={TWELVEDATA_API_KEY}"
+    )
 
     try:
-        for coro in asyncio.as_completed(tasks, timeout=10.0):
-            try:
-                result = await coro
-                if len(result) >= 3:
-                    prices = result
-                    break
-            except Exception as e:
-                errors.append(str(e))
-    except asyncio.TimeoutError:
-        errors.append("Timed out waiting for live market ticks")
-    finally:
-        for t in tasks:
-            if not t.done():
-                t.cancel()
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(url)
+            data = resp.json()
+    except Exception as e:
+        return {"status": "error", "message": f"Market feed error: {str(e)}"}
 
-    if len(prices) < 3:
-        return {
-            "status": "error",
-            "message": f"Could not fetch live ticks for {req.pair}. ({errors[0] if errors else 'Market closed'})",
-        }
+    if "values" not in data:
+        msg = data.get("message", "No market data returned (check API key or weekend hours).")
+        return {"status": "error", "message": msg}
 
-    # Compute momentum & micro-trend confidence
-    diffs = np.diff(prices)
-    ema_fast = float(np.mean(prices[-3:]))
-    ema_slow = float(np.mean(prices))
-    momentum = float(np.mean(diffs))
+    # Twelve Data returns newest first; reverse to chronological order
+    candles = list(reversed(data["values"]))
+    closes = np.array([float(c["close"]) for c in candles])
 
-    direction = "BUY (CALL)" if (ema_fast >= ema_slow and momentum >= 0) or momentum > 0 else "SELL (PUT)"
-    volatility = float(np.std(diffs)) if len(diffs) > 1 else 0.0
-    raw_score = 76 + min(16, int((abs(momentum) / (volatility + 1e-7)) * 10))
-    confidence = max(72, min(93, raw_score))
+    ema_fast = float(np.mean(closes[-5:]))
+    ema_slow = float(np.mean(closes[-20:]))
+    rsi = compute_rsi(closes, 14)
+
+    # Trend + RSI confirmation
+    bullish_points = (1 if ema_fast > ema_slow else 0) + (1 if rsi < 68 and rsi > 45 else 0)
+    direction = "BUY (CALL)" if bullish_points >= 1 and ema_fast >= ema_slow else "SELL (PUT)"
+
+    spread = abs(ema_fast - ema_slow) / (np.std(closes) + 1e-7)
+    confidence = min(92, max(73, int(75 + spread * 12)))
 
     return {
         "status": "success",
-        "pair": req.pair,
+        "pair": symbol,
         "signal": direction,
         "confidence": f"{confidence}%",
-        "last_price": prices[-1],
-        "ticks_analyzed": len(prices),
+        "last_price": float(closes[-1]),
+        "rsi": round(rsi, 1),
     }
