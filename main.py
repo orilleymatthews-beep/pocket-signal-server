@@ -13,7 +13,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-TWELVEDATA_API_KEY = "695f4449d0f74166ac41339c13898e42"
+TWELVEDATA_API_KEY = "695f4449d0f74166ac41339c13898e42".strip()
 
 class SignalRequest(BaseModel):
     ssid: str = ""
