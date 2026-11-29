@@ -1,7 +1,7 @@
 import asyncio
 import json
 import numpy as np
-import websockets
+import socketio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -20,10 +20,9 @@ class SignalRequest(BaseModel):
     pair: str = "EURGBP_otc"
 
 SERVERS = [
-    "wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket",
-    "wss://api-us-north.po.market/socket.io/?EIO=4&transport=websocket",
-    "wss://api-l.po.market/socket.io/?EIO=4&transport=websocket",
-    "wss://demo-api-eu.po.market/socket.io/?EIO=4&transport=websocket",
+    "https://events-po.com",
+    "https://po.market",
+    "https://po.market",
 ]
 
 HEADERS = {
@@ -31,52 +30,65 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 }
 
+def parse_auth_payload(raw_ssid: str):
+    text = raw_ssid.strip()
+    if text.startswith("42"):
+        text = text[2:]
+    parsed = json.loads(text)
+    if isinstance(parsed, list) and len(parsed) >= 2:
+        return parsed
+    return parsed
+
 @app.get("/")
 def health():
     return {"status": "online"}
 
 @app.post("/signal")
 async def get_signal(req: SignalRequest):
+    try:
+        auth_data = parse_auth_payload(req.ssid)
+    except Exception:
+        return {"status": "error", "message": "Invalid SSID format. Paste the full 42[\"auth\",{...}] line."}
+
     prices = []
-    last_error = "Could not connect to Pocket Option stream."
+    last_error = "No ticks received"
 
-    for uri in SERVERS:
+    for base_url in SERVERS:
+        sio = socketio.AsyncClient(reconnection=False, logger=False)
+        done = asyncio.Event()
+
+        @sio.on("updateStream")
+        async def on_stream(data):
+            if isinstance(data, list) and len(data) > 0:
+                item = data
+                if isinstance(item, list) and len(item) >= 3:
+                    prices.append(float(item))
+                elif isinstance(item, (int, float)):
+                    prices.append(float(item))
+            if len(prices) >= 5:
+                done.set()
+
         try:
-            async with websockets.connect(uri, additional_headers=HEADERS, ping_interval=None) as ws:
-                await asyncio.wait_for(ws.recv(), timeout=5.0)  # 0{...}
-                await ws.send("40")
-                await asyncio.wait_for(ws.recv(), timeout=5.0)  # 40{...}
-
-                # Send auth string and wait briefly for confirmation
-                await ws.send(req.ssid.strip())
-                await asyncio.sleep(0.8)
-
-                # Subscribe to asset ticks
-                await ws.send(f'42["changeSymbol",{{"asset":"{req.pair}","period":60}}]')
-
-                for _ in range(30):
-                    msg = await asyncio.wait_for(ws.recv(), timeout=4.0)
-                    if msg == "2":
-                        await ws.send("3")
-                    elif msg.startswith('42["updateStream"'):
-                        raw = json.loads(msg[2:])
-                        # Pocket Option sends either [price] or [[asset, timestamp, price]]
-                        if isinstance(raw, list) and len(raw) > 0:
-                            item = raw
-                            if isinstance(item, list) and len(item) >= 3:
-                                prices.append(float(item[2]))
-                            elif isinstance(item, (int, float)):
-                                prices.append(float(item))
-                        if len(prices) >= 6:
-                            break
-                if len(prices) >= 2:
-                    break
+            await asyncio.wait_for(
+                sio.connect(base_url, transports=["websocket"], headers=HEADERS),
+                timeout=5.0,
+            )
+            await sio.emit("auth", auth_data)
+            await asyncio.sleep(0.6)
+            await sio.emit("changeSymbol", {"asset": req.pair, "period": 60})
+            await asyncio.wait_for(done.wait(), timeout=6.0)
+            await sio.disconnect()
+            if len(prices) >= 2:
+                break
         except Exception as e:
-            last_error = f"{uri.split('/')[2]}: {str(e)}"
-            continue
+            last_error = f"{base_url}: {str(e)}"
+            try:
+                await sio.disconnect()
+            except Exception:
+                pass
 
     if len(prices) < 2:
-        return {"status": "error", "message": f"Stream closed ({last_error}). Refresh Pocket Option & copy a fresh SSID."}
+        return {"status": "error", "message": f"Stream timeout ({last_error}). Paste your newest 42[\"auth\",...] in Account."}
 
     diffs = np.diff(prices)
     momentum = float(np.mean(diffs))
