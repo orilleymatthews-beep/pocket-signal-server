@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import numpy as np
 import socketio
 from fastapi import FastAPI
@@ -31,13 +32,26 @@ HEADERS = {
 }
 
 def parse_auth_payload(raw_ssid: str):
-    text = raw_ssid.strip()
+    text = raw_ssid.strip().splitlines()[0]
     if text.startswith("42"):
         text = text[2:]
-    parsed = json.loads(text)
-    if isinstance(parsed, list) and len(parsed) >= 2:
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list) and len(parsed) >= 2:
+            return parsed[1]
         return parsed
-    return parsed
+    except Exception:
+        # Fallback if copied from Chrome preview with unquoted keys
+        token_match = re.search(r'sessionToken["\']?\s*:\s*["\']([^"\']+)["\']', raw_ssid)
+        uid_match = re.search(r'uid["\']?\s*:\s*["\']?(\d+)["\']?', raw_ssid)
+        if token_match and uid_match:
+            return {
+                "sessionToken": token_match.group(1),
+                "uid": uid_match.group(1),
+                "lang": "en",
+                "isChart": 1,
+            }
+        raise ValueError("Could not find sessionToken and uid")
 
 @app.get("/")
 def health():
@@ -48,7 +62,7 @@ async def get_signal(req: SignalRequest):
     try:
         auth_data = parse_auth_payload(req.ssid)
     except Exception:
-        return {"status": "error", "message": "Invalid SSID format. Paste the full 42[\"auth\",{...}] line."}
+        return {"status": "error", "message": "Invalid SSID. Right-click the 42[\"auth\",...] row in Chrome and click Copy message."}
 
     prices = []
     last_error = "No ticks received"
@@ -60,9 +74,9 @@ async def get_signal(req: SignalRequest):
         @sio.on("updateStream")
         async def on_stream(data):
             if isinstance(data, list) and len(data) > 0:
-                item = data
+                item = data[0]
                 if isinstance(item, list) and len(item) >= 3:
-                    prices.append(float(item))
+                    prices.append(float(item[2]))
                 elif isinstance(item, (int, float)):
                     prices.append(float(item))
             if len(prices) >= 5:
@@ -88,7 +102,7 @@ async def get_signal(req: SignalRequest):
                 pass
 
     if len(prices) < 2:
-        return {"status": "error", "message": f"Stream timeout ({last_error}). Paste your newest 42[\"auth\",...] in Account."}
+        return {"status": "error", "message": f"Stream timeout ({last_error}). Paste a fresh SSID in Account."}
 
     diffs = np.diff(prices)
     momentum = float(np.mean(diffs))
