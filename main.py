@@ -13,7 +13,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-TWELVEDATA_API_KEY = "695f4449d0f74166ac41339c13898e42".strip()
+TWELVEDATA_API_KEY = "PASTE_YOUR_TWELVEDATA_KEY_HERE".strip()
 
 class SignalRequest(BaseModel):
     ssid: str = ""
@@ -40,24 +40,35 @@ def health():
 
 @app.post("/signal")
 async def get_signal(req: SignalRequest):
+    if not TWELVEDATA_API_KEY or "PASTE_" in TWELVEDATA_API_KEY:
+        return {"status": "error", "message": "API key missing in main.py"}
+
     symbol = normalize_pair(req.pair)
-    url = (
-        f"https://twelvedata.com"
-        f"?symbol={symbol}&interval=1min&outputsize=30&apikey={TWELVEDATA_API_KEY}"
-    )
+    url = "https://twelvedata.com"
+    params = {
+        "symbol": symbol,
+        "interval": "1min",
+        "outputsize": 30,
+        "apikey": TWELVEDATA_API_KEY,
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json",
+    }
 
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.get(url)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, params=params, headers=headers)
+            if not resp.text.strip():
+                return {"status": "error", "message": f"Empty response (HTTP {resp.status_code})"}
             data = resp.json()
     except Exception as e:
-        return {"status": "error", "message": f"Market feed error: {str(e)}"}
+        return {"status": "error", "message": f"Feed error: {str(e)}"}
 
     if "values" not in data:
-        msg = data.get("message", "No market data returned (check API key or weekend hours).")
+        msg = data.get("message", str(data)[:120])
         return {"status": "error", "message": msg}
 
-    # Twelve Data returns newest first; reverse to chronological order
     candles = list(reversed(data["values"]))
     closes = np.array([float(c["close"]) for c in candles])
 
@@ -65,8 +76,7 @@ async def get_signal(req: SignalRequest):
     ema_slow = float(np.mean(closes[-20:]))
     rsi = compute_rsi(closes, 14)
 
-    # Trend + RSI confirmation
-    bullish_points = (1 if ema_fast > ema_slow else 0) + (1 if rsi < 68 and rsi > 45 else 0)
+    bullish_points = (1 if ema_fast > ema_slow else 0) + (1 if 45 < rsi < 68 else 0)
     direction = "BUY (CALL)" if bullish_points >= 1 and ema_fast >= ema_slow else "SELL (PUT)"
 
     spread = abs(ema_fast - ema_slow) / (np.std(closes) + 1e-7)
